@@ -40,3 +40,7 @@ paper/
 
 # macOS Finder metadata
 .DS_Store
+
+# 依赖环境(install_requirement.sh 建,机器本地,不入库)
+*_python_venv/
+*_npm_venv/
