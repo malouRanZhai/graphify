@@ -1509,12 +1509,44 @@ def _cpp_local_var_types(body_node, source: bytes, table: dict[str, str]) -> Non
     function body, for receiver-type inference in the cross-file member-call pass
     (#1547). Handles ``Foo f;``, ``Foo* f;``, ``Foo *f = ...;``, ``Foo f = Foo();``.
 
+    PARAMETERS are collected too (``void go(Foo& f)`` types ``f``): a member call
+    on a by-reference/pointer parameter is one of the most common C++ call shapes
+    and previously resolved to nothing — the table only saw block-local
+    declarations. Same precision rules apply to a parameter's declared type.
+
     Only a class-like (``type_identifier``/``qualified_identifier``) type with a
     single named declarator is recorded — PRECISION over recall: a built-in type
     (``int x``), an ambiguous multi-declarator line, or an un-nameable declarator
     contributes nothing rather than a guess. A qualified type ``ns::Foo`` records
     its simple tail ``Foo`` so it keys to the type's definition node label.
     """
+    # Parameters live on the enclosing function_definition's declarator, a
+    # sibling of the body — reach them via .parent (body is always the `body`
+    # field of its function_definition in tree-sitter-cpp).
+    func_def = body_node.parent
+    if func_def is not None and func_def.type == "function_definition":
+        declarator = func_def.child_by_field_name("declarator")
+        # Unwrap pointer/reference return-type wrappers around the
+        # function_declarator (`Foo* f(...)`).
+        while declarator is not None and declarator.type != "function_declarator":
+            declarator = declarator.child_by_field_name("declarator")
+        params = (declarator.child_by_field_name("parameters")
+                  if declarator is not None else None)
+        for p in (params.children if params is not None else []):
+            if p.type != "parameter_declaration":
+                continue
+            type_node = p.child_by_field_name("type")
+            if type_node is None or type_node.type not in (
+                "type_identifier", "qualified_identifier"
+            ):
+                continue
+            type_name = _read_text(type_node, source).split("::")[-1].strip()
+            p_decl = p.child_by_field_name("declarator")
+            if not (type_name and type_name[:1].isupper() and p_decl is not None):
+                continue
+            var = _cpp_declarator_name(p_decl, source)
+            if var and var not in table:
+                table[var] = type_name
     stack = [body_node]
     while stack:
         n = stack.pop()
@@ -2780,6 +2812,12 @@ def _extract_generic(
     # `include Foo::Bar` resolves for both spellings (#2302). Kept separate from
     # namespace_stack so Ruby method ids/labels are unchanged.
     ruby_namespace: list[str] = []
+    # C++ only: enclosing `namespace ns { ... }` segments. Kept separate from
+    # namespace_stack so C++ node IDS are unchanged (namespace_stack feeds
+    # _make_id); the namespace is stamped as node METADATA on free functions so
+    # the cross-file resolver can bind a qualified `ns::fn()` call to the one
+    # function defined inside `namespace ns`.
+    cpp_namespace: list[str] = []
     scope_stack: list[str] = []
     function_bodies: list[tuple[str, object]] = []
     # nids of function / method / class definitions in this file. The indirect-
@@ -3915,7 +3953,14 @@ def _extract_generic(
                 add_edge(parent_class_nid, func_nid, "method", line)
             else:
                 func_nid = _make_id(stem, func_name)
-                add_node(func_nid, f"{func_name}()", line)
+                # C++: stamp the enclosing `namespace ns` path so the cross-file
+                # pass can bind qualified `ns::fn()` calls to this definition.
+                func_meta = (
+                    {"cpp_namespace": "::".join(cpp_namespace)}
+                    if cpp_namespace and config.ts_module == "tree_sitter_cpp"
+                    else None
+                )
+                add_node(func_nid, f"{func_name}()", line, metadata=func_meta)
                 add_edge(file_nid, func_nid, "contains", line)
             callable_def_nids.add(func_nid)  # function / method def is callable
             if config.ts_module == "tree_sitter_python":
@@ -4492,6 +4537,27 @@ def _extract_generic(
                     walk(child, parent_class_nid=parent_class_nid)
             return
 
+        # C++ `namespace ns { ... }`: transparent for ids (free functions inside
+        # keep their bare-name ids so decl/def merging is unchanged), but the
+        # enclosing namespace path is tracked so function nodes get stamped with
+        # `metadata.cpp_namespace`. That stamp is what lets the cross-file
+        # member-call pass resolve a qualified `ns::fn()` call — the scope of a
+        # qualified call names a NAMESPACE just as often as a class, and namespace
+        # free functions previously resolved to nothing. Handles nested
+        # `namespace a::b {}` (name reads "a::b") and anonymous namespaces (no
+        # name field — recurse without pushing).
+        if config.ts_module == "tree_sitter_cpp" and t == "namespace_definition":
+            ns_name_node = node.child_by_field_name("name")
+            ns_text = _read_text(ns_name_node, source) if ns_name_node is not None else ""
+            ns_segments = [s for s in ns_text.split("::") if s]
+            cpp_namespace.extend(ns_segments)
+            body = node.child_by_field_name("body")
+            for child in (body.children if body is not None else node.children):
+                walk(child, parent_class_nid=None)
+            if ns_segments:
+                del cpp_namespace[-len(ns_segments):]
+            return
+
         # #2551: tree-sitter ERROR recovery can wrap declarations that plainly
         # sit inside a class body (e.g. the Kotlin grammar choking on a one-line
         # sibling member). The default recurse below deliberately drops
@@ -4771,6 +4837,10 @@ def _extract_generic(
             swift_receiver: str | None = None
             member_receiver: str | None = None
             kotlin_qualified_prefix: str | None = None
+            # C++ only: True for a `scope::fn()` call (qualified_identifier).
+            # The scope may name a class OR a namespace; the flag lets the
+            # cross-file resolver try both, which a bare receiver string can't.
+            cpp_qualified: bool = False
 
             # Special handling per language
             if config.ts_module == "tree_sitter_swift":
@@ -4931,10 +5001,23 @@ def _extract_generic(
                             member_receiver = _read_text(obj, source)
                         elif obj is not None and obj.type == "this":
                             member_receiver = "this"
+                        elif obj is not None and obj.type == "field_expression":
+                            # Chained receiver (`ctx.kv->method()`): capture the
+                            # chain text verbatim. It can't be typed by the local
+                            # table (keys are simple names), but the resolver's
+                            # unique-member fallback needs to tell a member-access
+                            # CHAIN apart from a bare unknown identifier — only
+                            # the chain form may fall back to a name-unique
+                            # INFERRED match (#1547 precision rule holds for
+                            # bare receivers).
+                            member_receiver = _read_text(obj, source)
                     elif func_node.type == "qualified_identifier":
                         # `Foo::bar()`: the scope (`Foo`) is the receiver type named
                         # explicitly in source (EXTRACTED), the name is the callee.
+                        # The scope may equally be a NAMESPACE (`ns::fn()`) —
+                        # cpp_qualified lets the resolver try both.
                         is_member_call = True
+                        cpp_qualified = True
                         name = func_node.child_by_field_name("name")
                         if name:
                             callee_name = _read_text(name, source)
@@ -5113,6 +5196,8 @@ def _extract_generic(
                     # suffix sets, so a source_file suffix alone can't separate them.
                     if config.ts_module == "tree_sitter_cpp":
                         rc_entry["lang"] = "cpp"
+                        if cpp_qualified:
+                            rc_entry["qualified"] = True
                     # C#: tag the raw_call so _resolve_csharp_member_calls claims
                     # it, and stamp the receiver's type from the method's SCOPED
                     # bindings by the call's byte offset (#1609, per-method since

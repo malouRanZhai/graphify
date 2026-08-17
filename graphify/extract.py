@@ -3006,6 +3006,20 @@ def _resolve_typescript_member_calls(
         })
 
 
+# Ubiquitous std-container/string/smart-pointer member names. The chained-receiver
+# fallback in _resolve_cpp_member_calls matches by corpus-unique member NAME; a
+# repo that happens to define exactly one `size()` must not absorb every
+# `vec.size()` call, so these names never resolve by name alone.
+_CPP_STD_MEMBER_NOISE = frozenset({
+    "size", "length", "empty", "clear", "resize", "reserve", "capacity",
+    "data", "begin", "end", "cbegin", "cend", "rbegin", "rend",
+    "push_back", "pop_back", "emplace_back", "emplace", "insert", "erase",
+    "find", "count", "at", "front", "back", "swap", "fill", "assign",
+    "c_str", "str", "substr", "append", "get", "reset", "release",
+    "first", "second", "load", "store",
+})
+
+
 def _resolve_cpp_member_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -3024,8 +3038,13 @@ def _resolve_cpp_member_calls(
 
     Receiver typing, by precision tier:
       * ``Foo::bar()`` — the scope ``Foo`` names the type explicitly -> EXTRACTED.
+      * ``ns::fn()`` — the scope names a NAMESPACE; binds to the one function
+        stamped ``metadata.cpp_namespace == ns`` by the extractor -> EXTRACTED.
       * ``this->bar()`` — the receiver is the caller's own enclosing class -> EXTRACTED.
-      * ``f.bar()`` / ``f->bar()`` — ``f`` typed via the file's local table -> INFERRED.
+      * ``f.bar()`` / ``f->bar()`` — ``f`` typed via the file's local table
+        (block locals AND parameters) -> INFERRED.
+      * ``a.b->m()`` — a CHAINED receiver can't be table-typed; falls back to a
+        corpus-unique member-name match (std-member names excluded) -> INFERRED.
     A receiver whose type can't be inferred locally is SKIPPED (no guess): a false
     call edge is worse than a missing one. The ``_merge_decl_def_classes`` pass has
     already folded each header/impl class pair into one node, so a paired class is a
@@ -3054,12 +3073,31 @@ def _resolve_cpp_member_calls(
         if n.get("source_file") and n.get("id") in contained and _is_type_like_definition(n):
             type_def_nids.setdefault(_key(n.get("label", "")), []).append(n["id"])
 
+    # Namespace free functions: (namespace_key, function_key) -> [function nids],
+    # from the `metadata.cpp_namespace` stamp the extractor puts on functions
+    # defined inside `namespace ns { ... }`. Nested namespaces register under
+    # both the full path key ("a::b") and the tail segment ("b") so a partially
+    # qualified call from a sibling scope still binds; a tail shared by two
+    # namespaces grows the list past one and the god-node guard bails.
+    ns_func_index: dict[tuple[str, str], list[str]] = {}
+    for n in all_nodes:
+        ns = (n.get("metadata") or {}).get("cpp_namespace")
+        if not ns or not n.get("source_file"):
+            continue
+        fn_key = _key(n.get("label", ""))
+        keys = {_key(ns), _key(ns.split("::")[-1])}
+        for ns_key in keys:
+            ns_func_index.setdefault((ns_key, fn_key), []).append(n["id"])
+
     # (type_node_id, method_key) -> method_node_id, and caller -> enclosing type
     # (the owning class) for `this->` calls. A C++ class owns its members via
     # `method` edges (out-of-line definitions) AND `defines` edges (in-class
     # declarations, which the extractor models as fields); index both so a header-
     # declared `void bar();` resolves. `method` wins when a key has both.
+    # member_name_index (method_key -> C/C++ member nids, all types) backs the
+    # CHAINED-receiver fallback below — corpus-unique names only.
     method_index: dict[tuple[str, str], str] = {}
+    member_name_index: dict[str, set[str]] = {}
     enclosing_type: dict[str, str] = {}
     for rel in ("defines", "method"):
         for e in all_edges:
@@ -3071,6 +3109,10 @@ def _resolve_cpp_member_calls(
                 continue
             enclosing_type.setdefault(tgt, src)
             method_index[(src, _key(tnode.get("label", "")))] = tgt
+            sf = str(tnode.get("source_file") or "")
+            if sf.endswith((".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx",
+                            ".cu", ".cuh", ".metal")):
+                member_name_index.setdefault(_key(tnode.get("label", "")), set()).add(tgt)
 
     all_raw_calls: list[dict] = []
     for result in per_file:
@@ -3098,8 +3140,66 @@ def _resolve_cpp_member_calls(
             if not type_nid:
                 continue
             type_qualified = True
+        elif rc.get("qualified"):
+            # scope::fn(): the scope names a TYPE or a NAMESPACE, both spelled
+            # out in source -> EXTRACTED either way. Type wins when unique;
+            # otherwise the one function stamped `namespace <scope>` binds a
+            # namespace free function (`attention::compute(...)`), which the
+            # old uppercase-only type path silently dropped.
+            type_defs = type_def_nids.get(_key(receiver), [])
+            if len(type_defs) == 1:
+                type_nid = type_defs[0]
+                type_qualified = True
+            else:
+                ns_funcs = ns_func_index.get((_key(receiver), _key(callee)), [])
+                if len(ns_funcs) != 1:  # ambiguous or absent -> bail
+                    continue
+                target = ns_funcs[0]
+                if target == caller or (caller, target) in existing_pairs:
+                    continue
+                existing_pairs.add((caller, target))
+                all_edges.append({
+                    "source": caller,
+                    "target": target,
+                    "relation": "calls",
+                    "context": "call",
+                    "confidence": "EXTRACTED",
+                    "confidence_score": 1.0,
+                    "source_file": src_file,
+                    "source_location": rc.get("source_location"),
+                    "weight": 1.0,
+                })
+                continue
+        elif "." in receiver or "->" in receiver:
+            # Chained receiver (`ctx.kv->method()`): the local table can't type
+            # a chain, but the chain itself proves this is a member access on a
+            # struct path — fall back to a corpus-UNIQUE member name match,
+            # INFERRED, never for a bare identifier receiver (the #1547
+            # precision rule) and never for ubiquitous std-container member
+            # names (a unique in-repo `size()` must not absorb `vec.size()`).
+            if _key(callee) in _CPP_STD_MEMBER_NOISE:
+                continue
+            cands = member_name_index.get(_key(callee), set())
+            if len(cands) != 1:  # ambiguous or absent -> bail (god-node guard)
+                continue
+            target = next(iter(cands))
+            if target == caller or (caller, target) in existing_pairs:
+                continue
+            existing_pairs.add((caller, target))
+            all_edges.append({
+                "source": caller,
+                "target": target,
+                "relation": "calls",
+                "context": "call",
+                "confidence": "INFERRED",
+                "confidence_score": 0.6,
+                "source_file": src_file,
+                "source_location": rc.get("source_location"),
+                "weight": 1.0,
+            })
+            continue
         elif receiver[:1].isupper():
-            # Foo::bar(): the type is named explicitly in source.
+            # Foo.bar() on a Type-cased object: the type is named in source.
             type_defs = type_def_nids.get(_key(receiver), [])
             if len(type_defs) != 1:  # ambiguous or absent -> bail (god-node guard)
                 continue
